@@ -6,6 +6,7 @@ import os
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message
+from aiogram.filters import CommandStart
 from google import genai
 
 load_dotenv()
@@ -70,6 +71,23 @@ def build_block(label: str, text: str, max_len: int) -> str:
     if len(safe_text) > max_len:
         safe_text = safe_text[:max_len] + "..."
     return f"{label}\n<blockquote expandable>{safe_text}</blockquote>"
+
+
+@dp.message(CommandStart())
+async def handle_start(message: Message):
+    first_name = html.escape(message.from_user.first_name or "friend")
+    welcome_text = (
+        f"🎧 <b>Hey {first_name}, welcome!</b>\n\n"
+        "<i>Every great song has a story behind its words.</i>\n\n"
+        "<blockquote>"
+        "🎵 <b>In Private Chat:</b>\n"
+        "Drop any audio file here and I'll reply with the full English lyrics + poetic Persian translation.\n\n"
+        "📢 <b>In Your Channel:</b>\n"
+        "Add me as an admin and I'll automatically pair every track you post with its lyrics."
+        "</blockquote>\n\n"
+        "✨ <i>Go ahead, send your first track!</i>"
+    )
+    await message.answer(welcome_text, parse_mode="HTML")
 
 
 @dp.message(F.audio)
