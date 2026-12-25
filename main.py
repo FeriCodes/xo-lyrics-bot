@@ -6,12 +6,18 @@ import os
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message
+from google import genai
 
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 if not BOT_TOKEN:
     raise ValueError("BOT_TOKEN environment variable is not set. Please set it in your .env file.")
 
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+if not GEMINI_API_KEY:
+    raise ValueError("GEMINI_API_KEY environment variable is not set. Please set it in your .env file.")
+
+genai_client = genai.Client(api_key=GEMINI_API_KEY)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
@@ -36,6 +42,36 @@ async def fetch_lyrics(artist: str, title: str) -> str | None:
             return data.get("plainLyrics")
 
 
+async def translate_lyrics(lyrics: str, retries: int = 3) -> str | None:
+    prompt = (
+        "Translate the following song lyrics into natural, fluent, and poetic Persian. "
+        "Preserve the meaning, tone, and line breaks. "
+        "Return ONLY the Persian translation without any introduction, notes, or extra text.\n\n"
+        f"{lyrics}"
+    )
+    for attempt in range(1, retries + 1):
+        try:
+            response = await genai_client.aio.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=prompt,
+            )
+            return response.text.strip() if response.text else None
+        except Exception as e:
+            print(f"Translation error (attempt {attempt}/{retries}): {e}")
+            if "503" in str(e) and attempt < retries:
+                await asyncio.sleep(2 * attempt)  # Wait 2s, then 4s
+                continue
+            return None
+    return None
+
+
+def build_block(label: str, text: str, max_len: int) -> str:
+    safe_text = html.escape(text)
+    if len(safe_text) > max_len:
+        safe_text = safe_text[:max_len] + "..."
+    return f"{label}\n<blockquote expandable>{safe_text}</blockquote>"
+
+
 @dp.message(F.audio)
 @dp.channel_post(F.audio)
 async def handle_audio(message: Message):
@@ -53,20 +89,27 @@ async def handle_audio(message: Message):
         print(f"Lyrics not found for: {performer} - {cleaned_title}")
         return
 
+    translated = await translate_lyrics(lyrics)
+
     safe_performer = html.escape(performer)
     safe_title = html.escape(cleaned_title)
-    safe_lyrics = html.escape(lyrics)
-
     header = f"🎵 <b>{safe_title}</b>\n👤 <i>{safe_performer}</i>\n\n"
 
-    # Trim lyrics before wrapping in HTML tags so we don't break closing tags
-    max_lyrics_len = 4096 - len(header) - 50
-    if len(safe_lyrics) > max_lyrics_len:
-        safe_lyrics = safe_lyrics[:max_lyrics_len] + "..."
+    single_max = 4096 - len(header) - 80
+    english_block = build_block("🇬🇧 <b>Lyrics:</b>", lyrics, single_max)
 
-    full_text = f"{header}<blockquote expandable>{safe_lyrics}</blockquote>"
+    if not translated:
+        await message.reply(header + english_block, parse_mode="HTML")
+        return
 
-    await message.reply(full_text, parse_mode="HTML")
+    persian_block = build_block("🇮🇷 <b>ترجمه فارسی:</b>", translated, single_max)
+    combined_text = f"{header}{english_block}\n\n{persian_block}"
+
+    if len(combined_text) <= 4096:
+        await message.reply(combined_text, parse_mode="HTML")
+    else:
+        await message.reply(header + english_block, parse_mode="HTML")
+        await message.reply(header + persian_block, parse_mode="HTML")
 
 
 async def main():
