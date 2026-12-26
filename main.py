@@ -35,7 +35,8 @@ async def fetch_lyrics(artist: str, title: str) -> str | None:
         "artist_name": artist,
         "track_name": title,
     }
-    async with aiohttp.ClientSession() as session:
+    timeout = aiohttp.ClientTimeout(total=10)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
         async with session.get(url, params=params) as response:
             if response.status != 200:
                 return None
@@ -45,9 +46,11 @@ async def fetch_lyrics(artist: str, title: str) -> str | None:
 
 async def translate_lyrics(lyrics: str, retries: int = 3) -> str | None:
     prompt = (
-        "Translate the following song lyrics into natural, fluent, and poetic Persian. "
-        "Preserve the meaning, tone, and line breaks. "
-        "Return ONLY the Persian translation without any introduction, notes, or extra text.\n\n"
+        "Create a line-by-line bilingual version of the following song lyrics. "
+        "Write each original English line first, followed immediately on the next line "
+        "by its natural, fluent, and conversational Persian translation. "
+        "Preserve blank lines between stanzas. Leave simple vocalizations (like 'Ah', 'Oh', 'Yeah') as-is without translation. "
+        "Return ONLY the bilingual lyrics without any introduction, notes, or extra text.\n\n"
         f"{lyrics}"
     )
     for attempt in range(1, retries + 1):
@@ -60,17 +63,10 @@ async def translate_lyrics(lyrics: str, retries: int = 3) -> str | None:
         except Exception as e:
             print(f"Translation error (attempt {attempt}/{retries}): {e}")
             if "503" in str(e) and attempt < retries:
-                await asyncio.sleep(2 * attempt)  # Wait 2s, then 4s
+                await asyncio.sleep(2 * attempt)
                 continue
             return None
     return None
-
-
-def build_block(label: str, text: str, max_len: int) -> str:
-    safe_text = html.escape(text)
-    if len(safe_text) > max_len:
-        safe_text = safe_text[:max_len] + "..."
-    return f"{label}\n<blockquote expandable>{safe_text}</blockquote>"
 
 
 @dp.message(CommandStart())
@@ -81,9 +77,9 @@ async def handle_start(message: Message):
         "<i>Every great song has a story behind its words.</i>\n\n"
         "<blockquote>"
         "🎵 <b>In Private Chat:</b>\n"
-        "Drop any audio file here and I'll reply with the full English lyrics + poetic Persian translation.\n\n"
+        "Drop any audio file here and I'll reply with line-by-line English lyrics and Persian translation.\n\n"
         "📢 <b>In Your Channel:</b>\n"
-        "Add me as an admin and I'll automatically pair every track you post with its lyrics."
+        "Add me as an admin and I'll automatically pair every track you post with its bilingual lyrics."
         "</blockquote>\n\n"
         "✨ <i>Go ahead, send your first track!</i>"
     )
@@ -95,39 +91,63 @@ async def handle_start(message: Message):
 async def handle_audio(message: Message):
     performer = message.audio.performer
     title = message.audio.title
+    is_private = message.chat.type == "private"
 
     if not performer or not title:
         print("Missing metadata, skipping...")
+        if is_private:
+            await message.reply("❌ This audio file is missing artist or title metadata.")
         return
 
-    cleaned_title = clean_title(title)
-    lyrics = await fetch_lyrics(performer, cleaned_title)
+    status_msg = None
+    if is_private:
+        status_msg = await message.reply("⏳ <i>Finding lyrics & translating...</i>", parse_mode="HTML")
 
-    if not lyrics:
-        print(f"Lyrics not found for: {performer} - {cleaned_title}")
-        return
+    try:
+        cleaned_title = clean_title(title)
+        lyrics = await fetch_lyrics(performer, cleaned_title)
 
-    translated = await translate_lyrics(lyrics)
+        if not lyrics:
+            print(f"Lyrics not found for: {performer} - {cleaned_title}")
+            if is_private:
+                await message.reply(
+                    f"❌ Lyrics not found for <b>{html.escape(performer)} - {html.escape(cleaned_title)}</b>.",
+                    parse_mode="HTML",
+                )
+            return
 
-    safe_performer = html.escape(performer)
-    safe_title = html.escape(cleaned_title)
-    header = f"🎵 <b>{safe_title}</b>\n👤 <i>{safe_performer}</i>\n\n"
+        bilingual = await translate_lyrics(lyrics)
+        content = bilingual if bilingual else lyrics
 
-    single_max = 4096 - len(header) - 80
-    english_block = build_block("🇬🇧 <b>Lyrics:</b>", lyrics, single_max)
+        safe_performer = html.escape(performer)
+        safe_title = html.escape(cleaned_title)
+        header = f"🎵 <b>{safe_title}</b>\n👤 <i>{safe_performer}</i>\n\n"
 
-    if not translated:
-        await message.reply(header + english_block, parse_mode="HTML")
-        return
+        safe_content = html.escape(content)
+        max_chunk = 4096 - len(header) - 50
 
-    persian_block = build_block("🇮🇷 <b>ترجمه فارسی:</b>", translated, single_max)
-    combined_text = f"{header}{english_block}\n\n{persian_block}"
+        if len(safe_content) <= max_chunk:
+            full_text = f"{header}<blockquote expandable>{safe_content}</blockquote>"
+            await message.reply(full_text, parse_mode="HTML")
+        else:
+            # Split cleanly at a newline so no line gets cut in half
+            split_idx = safe_content.rfind("\n", 0, max_chunk)
+            if split_idx == -1:
+                split_idx = max_chunk
 
-    if len(combined_text) <= 4096:
-        await message.reply(combined_text, parse_mode="HTML")
-    else:
-        await message.reply(header + english_block, parse_mode="HTML")
-        await message.reply(header + persian_block, parse_mode="HTML")
+            part1 = safe_content[:split_idx].strip()
+            part2 = safe_content[split_idx:].strip()[:max_chunk]
+
+            await message.reply(f"{header}<blockquote expandable>{part1}</blockquote>", parse_mode="HTML")
+            await message.reply(
+                f"{header}<i>(Part 2)</i>\n<blockquote expandable>{part2}</blockquote>", parse_mode="HTML"
+            )
+    finally:
+        if status_msg:
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
 
 
 async def main():
