@@ -132,7 +132,11 @@ async def send_lyrics_response(
 
     safe_performer = html.escape(performer)
     safe_title = html.escape(title)
-    header = f"🎵 <b>{safe_title}</b>\n👤 <i>{safe_performer}</i>\n\n"
+
+    if performer and performer.strip().lower() != "unknown" and performer.strip().lower() != title.strip().lower():
+        header = f"🎵 <b>{safe_title}</b>\n👤 <i>{safe_performer}</i>\n\n"
+    else:
+        header = f"🎵 <b>{safe_title}</b>\n\n"
 
     safe_content = html.escape(content)
     max_chunk = 4096 - len(header) - 50
@@ -246,9 +250,14 @@ async def handle_text_search(message: Message):
         # Build inline buttons for multiple matches
         buttons = []
         for track in tracks:
-            artist = track.get("artistName", "Unknown")
-            title = track.get("trackName", "Unknown")
-            label = f"🎵 {title} — {artist}"
+            artist = track.get("artistName", "Unknown").strip()
+            title = track.get("trackName", "Unknown").strip()
+
+            if artist.lower() != "unknown" and artist.lower() != title.lower():
+                label = f"🎵 {title} — {artist}"
+            else:
+                label = f"🎵 {title}"
+
             if len(label) > 60:
                 label = label[:57] + "..."
             buttons.append(
