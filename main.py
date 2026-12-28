@@ -6,7 +6,7 @@ from aiohttp import web
 import os
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F
-from aiogram.types import Message
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.filters import CommandStart
 from google import genai
 
@@ -37,12 +37,62 @@ async def fetch_lyrics(artist: str, title: str) -> str | None:
         "track_name": title,
     }
     timeout = aiohttp.ClientTimeout(total=10)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.get(url, params=params) as response:
-            if response.status != 200:
-                return None
-            data = await response.json()
-            return data.get("plainLyrics")
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url, params=params) as response:
+                if response.status != 200:
+                    return None
+                data = await response.json()
+                return data.get("plainLyrics")
+    except Exception as e:
+        print(f"Fetch error: {e}")
+        return None
+
+
+async def search_lyrics(query: str, limit: int = 8) -> list[dict]:
+    url = "https://lrclib.net/api/search"
+    params = {"q": query}
+    timeout = aiohttp.ClientTimeout(total=10)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url, params=params) as response:
+                if response.status != 200:
+                    return []
+                results = await response.json()
+    except Exception as e:
+        print(f"Search error: {e}")
+        return []
+
+    # Keep only tracks with lyrics and skip duplicate artist+title pairs
+    unique_tracks = []
+    seen = set()
+    for item in results:
+        if not item.get("plainLyrics"):
+            continue
+        artist = item.get("artistName", "Unknown").strip()
+        title = item.get("trackName", "Unknown").strip()
+        key = (artist.lower(), title.lower())
+        if key not in seen:
+            seen.add(key)
+            unique_tracks.append(item)
+        if len(unique_tracks) >= limit:
+            break
+
+    return unique_tracks
+
+
+async def fetch_lyrics_by_id(track_id: int) -> dict | None:
+    url = f"https://lrclib.net/api/get/{track_id}"
+    timeout = aiohttp.ClientTimeout(total=10)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url) as response:
+                if response.status != 200:
+                    return None
+                return await response.json()
+    except Exception as e:
+        print(f"Fetch by ID error: {e}")
+        return None
 
 
 async def translate_lyrics(lyrics: str, retries: int = 3) -> str | None:
@@ -70,6 +120,43 @@ async def translate_lyrics(lyrics: str, retries: int = 3) -> str | None:
     return None
 
 
+async def send_lyrics_response(
+    message: Message,
+    performer: str,
+    title: str,
+    lyrics: str,
+    reply: bool = True,
+):
+    bilingual = await translate_lyrics(lyrics)
+    content = bilingual if bilingual else lyrics
+
+    safe_performer = html.escape(performer)
+    safe_title = html.escape(title)
+    header = f"🎵 <b>{safe_title}</b>\n👤 <i>{safe_performer}</i>\n\n"
+
+    safe_content = html.escape(content)
+    max_chunk = 4096 - len(header) - 50
+    send_fn = message.reply if reply else message.answer
+
+    if len(safe_content) <= max_chunk:
+        full_text = f"{header}<blockquote expandable>{safe_content}</blockquote>"
+        await send_fn(full_text, parse_mode="HTML")
+    else:
+        # Split cleanly at a newline so no line gets cut in half
+        split_idx = safe_content.rfind("\n", 0, max_chunk)
+        if split_idx == -1:
+            split_idx = max_chunk
+
+        part1 = safe_content[:split_idx].strip()
+        part2 = safe_content[split_idx:].strip()[:max_chunk]
+
+        await send_fn(f"{header}<blockquote expandable>{part1}</blockquote>", parse_mode="HTML")
+        await send_fn(
+            f"{header}<i>(Part 2)</i>\n<blockquote expandable>{part2}</blockquote>",
+            parse_mode="HTML",
+        )
+
+
 @dp.message(CommandStart())
 async def handle_start(message: Message):
     first_name = html.escape(message.from_user.first_name or "friend")
@@ -78,11 +165,11 @@ async def handle_start(message: Message):
         "<i>Every great song has a story behind its words.</i>\n\n"
         "<blockquote>"
         "🎵 <b>In Private Chat:</b>\n"
-        "Drop any audio file here and I'll reply with line-by-line English lyrics and Persian translation.\n\n"
+        "Send any audio file or simply type a song name to get line-by-line English lyrics and Persian translation.\n\n"
         "📢 <b>In Your Channel:</b>\n"
         "Add me as an admin and I'll automatically pair every track you post with its bilingual lyrics."
         "</blockquote>\n\n"
-        "✨ <i>Go ahead, send your first track!</i>"
+        "✨ <i>Go ahead, send a track or type a song name!</i>"
     )
     await message.answer(welcome_text, parse_mode="HTML")
 
@@ -117,38 +204,105 @@ async def handle_audio(message: Message):
                 )
             return
 
-        bilingual = await translate_lyrics(lyrics)
-        content = bilingual if bilingual else lyrics
-
-        safe_performer = html.escape(performer)
-        safe_title = html.escape(cleaned_title)
-        header = f"🎵 <b>{safe_title}</b>\n👤 <i>{safe_performer}</i>\n\n"
-
-        safe_content = html.escape(content)
-        max_chunk = 4096 - len(header) - 50
-
-        if len(safe_content) <= max_chunk:
-            full_text = f"{header}<blockquote expandable>{safe_content}</blockquote>"
-            await message.reply(full_text, parse_mode="HTML")
-        else:
-            # Split cleanly at a newline so no line gets cut in half
-            split_idx = safe_content.rfind("\n", 0, max_chunk)
-            if split_idx == -1:
-                split_idx = max_chunk
-
-            part1 = safe_content[:split_idx].strip()
-            part2 = safe_content[split_idx:].strip()[:max_chunk]
-
-            await message.reply(f"{header}<blockquote expandable>{part1}</blockquote>", parse_mode="HTML")
-            await message.reply(
-                f"{header}<i>(Part 2)</i>\n<blockquote expandable>{part2}</blockquote>", parse_mode="HTML"
-            )
+        await send_lyrics_response(message, performer, cleaned_title, lyrics, reply=True)
     finally:
         if status_msg:
             try:
                 await status_msg.delete()
             except Exception:
                 pass
+
+
+@dp.message(F.text, F.chat.type == "private")
+async def handle_text_search(message: Message):
+    query = message.text.strip()
+    if not query or query.startswith("/") or len(query) > 100:
+        return
+
+    status_msg = await message.reply("🔍 <i>Searching...</i>", parse_mode="HTML")
+
+    try:
+        tracks = await search_lyrics(query)
+
+        if not tracks:
+            await message.reply(
+                f"❌ No songs found for <b>{html.escape(query)}</b>.",
+                parse_mode="HTML",
+            )
+            return
+
+        # If only one clear match is found, send lyrics immediately
+        if len(tracks) == 1:
+            track = tracks[0]
+            await send_lyrics_response(
+                message,
+                track.get("artistName", "Unknown"),
+                track.get("trackName", "Unknown"),
+                track["plainLyrics"],
+                reply=True,
+            )
+            return
+
+        # Build inline buttons for multiple matches
+        buttons = []
+        for track in tracks:
+            artist = track.get("artistName", "Unknown")
+            title = track.get("trackName", "Unknown")
+            label = f"🎵 {title} — {artist}"
+            if len(label) > 60:
+                label = label[:57] + "..."
+            buttons.append(
+                [
+                    InlineKeyboardButton(
+                        text=label,
+                        callback_data=f"lyrics:{track['id']}",
+                    )
+                ]
+            )
+
+        keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
+        await message.reply(
+            f"🔎 Found <b>{len(tracks)}</b> matches for <i>{html.escape(query)}</i>.\nChoose a song:",
+            reply_markup=keyboard,
+            parse_mode="HTML",
+        )
+    finally:
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+
+
+@dp.callback_query(F.data.startswith("lyrics:"))
+async def handle_lyrics_callback(callback: CallbackQuery):
+    await callback.answer()
+    track_id = int(callback.data.split(":")[1])
+
+    await callback.message.edit_text("⏳ <i>Fetching lyrics & translating...</i>", parse_mode="HTML")
+
+    try:
+        track = await fetch_lyrics_by_id(track_id)
+        if not track or not track.get("plainLyrics"):
+            await callback.message.answer("❌ Sorry, lyrics for this track are no longer available.")
+            return
+
+        await send_lyrics_response(
+            callback.message,
+            track.get("artistName", "Unknown"),
+            track.get("trackName", "Unknown"),
+            track["plainLyrics"],
+            reply=False,
+        )
+    finally:
+        try:
+            await callback.message.delete()
+        except Exception:
+            pass
+
+
+@dp.message(F.chat.type == "private")
+async def handle_unsupported(message: Message):
+    await message.reply("🎧 Please send an audio file or type a song name!")
 
 
 async def health_check(request):
