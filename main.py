@@ -175,7 +175,19 @@ async def handle_start(message: Message):
         "</blockquote>\n\n"
         "✨ <i>Go ahead, send a track or type a song name!</i>"
     )
-    await message.answer(welcome_text, parse_mode="HTML")
+
+    me = await message.bot.get_me()
+    add_to_channel_url = f"https://t.me/{me.username}?startchannel=true&admin=post_messages"
+
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🔎 Search a Song", callback_data="search_prompt")],
+            [InlineKeyboardButton(text="📢 Add to My Channel", url=add_to_channel_url)],
+            [InlineKeyboardButton(text="📖 How to Use", callback_data="show_help")],
+        ]
+    )
+
+    await message.answer(welcome_text, reply_markup=keyboard, parse_mode="HTML")
 
 
 @dp.message(Command("help"))
@@ -190,6 +202,21 @@ async def handle_help(message: Message):
         "Add me as an admin to your music channel (with permission to post messages) and I'll automatically reply to every track with its lyrics."
     )
     await message.answer(help_text, parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "show_help")
+async def handle_help_callback(callback: CallbackQuery):
+    await callback.answer()
+    await handle_help(callback.message)
+
+
+@dp.callback_query(F.data == "search_prompt")
+async def handle_search_prompt(callback: CallbackQuery):
+    await callback.answer()
+    await callback.message.answer(
+        "🔎 <b>Type the song name or artist</b> (e.g., <i>Imagine</i> or <i>Pink Floyd Wish You Were Here</i>):",
+        parse_mode="HTML",
+    )
 
 
 @dp.message(F.audio)
