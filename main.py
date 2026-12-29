@@ -7,7 +7,7 @@ import os
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
-from aiogram.filters import CommandStart
+from aiogram.filters import CommandStart, Command
 from google import genai
 
 load_dotenv()
@@ -176,6 +176,20 @@ async def handle_start(message: Message):
         "✨ <i>Go ahead, send a track or type a song name!</i>"
     )
     await message.answer(welcome_text, parse_mode="HTML")
+
+
+@dp.message(Command("help"))
+async def handle_help(message: Message):
+    help_text = (
+        "📖 <b>How to use this bot:</b>\n\n"
+        "🎵 <b>1. Send an Audio File:</b>\n"
+        "Forward or upload any song to get its lyrics & Persian translation.\n\n"
+        "🔎 <b>2. Search by Name:</b>\n"
+        "Just type a song title (e.g., <i>Imagine</i> or <i>Pink Floyd Wish You Were Here</i>) and pick from the list.\n\n"
+        "📢 <b>3. Channel Automation:</b>\n"
+        "Add me as an admin to your music channel (with permission to post messages) and I'll automatically reply to every track with its lyrics."
+    )
+    await message.answer(help_text, parse_mode="HTML")
 
 
 @dp.message(F.audio)
