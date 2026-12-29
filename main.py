@@ -6,7 +6,7 @@ from aiohttp import web
 import os
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
 from aiogram.filters import CommandStart, Command
 from google import genai
 
@@ -345,6 +345,12 @@ async def start_web_server():
 
 async def main():
     await start_web_server()
+    await bot.set_my_commands(
+        [
+            BotCommand(command="start", description="Start the bot"),
+            BotCommand(command="help", description="How to use the bot"),
+        ]
+    )
     print("Bot is running...")
     await dp.start_polling(bot)
 
