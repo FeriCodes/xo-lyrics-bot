@@ -4,6 +4,7 @@ import asyncio
 import aiohttp
 from aiohttp import web
 import os
+from uuid import uuid4
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
@@ -22,6 +23,7 @@ if not GEMINI_API_KEY:
 genai_client = genai.Client(api_key=GEMINI_API_KEY)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
+search_cache: dict[str, dict] = {}
 
 
 def clean_title(text: str) -> str:
@@ -52,67 +54,86 @@ def is_persian(text: str) -> bool:
 
 
 async def fetch_lyrics(artist: str, title: str) -> str | None:
-    url = "https://lrclib.net/api/get"
-    params = {
-        "artist_name": artist,
-        "track_name": title,
-    }
     timeout = aiohttp.ClientTimeout(total=10)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url, params=params) as response:
-                if response.status != 200:
-                    return None
-                data = await response.json()
-                return data.get("plainLyrics")
+            # 1. Try LRCLIB exact match
+            async with session.get(
+                "https://lrclib.net/api/get",
+                params={"artist_name": artist, "track_name": title},
+            ) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    if data.get("plainLyrics"):
+                        return data["plainLyrics"]
+
+            # 2. Fallback to Lyrics.ovh
+            async with session.get(f"https://api.lyrics.ovh/v1/{artist}/{title}") as response:
+                if response.status == 200:
+                    data = await response.json()
+                    if data.get("lyrics"):
+                        return data["lyrics"].strip()
     except Exception as e:
         print(f"Fetch error: {e}")
-        return None
+    return None
 
 
-async def search_lyrics(query: str, limit: int = 8) -> list[dict]:
-    url = "https://lrclib.net/api/search"
-    params = {"q": query}
+async def search_tracks(query: str, limit: int = 24) -> list[dict]:
+    url = "https://api.deezer.com/search"
+    params = {"q": query, "limit": 50}
     timeout = aiohttp.ClientTimeout(total=10)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(url, params=params) as response:
                 if response.status != 200:
                     return []
-                results = await response.json()
+                data = await response.json()
+                results = data.get("data", [])
     except Exception as e:
-        print(f"Search error: {e}")
+        print(f"Deezer search error: {e}")
         return []
 
-    # Keep only tracks with lyrics and skip duplicate artist+title pairs
     unique_tracks = []
     seen = set()
     for item in results:
-        if not item.get("plainLyrics"):
-            continue
-        artist = item.get("artistName", "Unknown").strip()
-        title = item.get("trackName", "Unknown").strip()
+        title = item.get("title", "Unknown").strip()
+        artist = item.get("artist", {}).get("name", "Unknown").strip()
         key = (artist.lower(), title.lower())
         if key not in seen:
             seen.add(key)
-            unique_tracks.append(item)
+            unique_tracks.append(
+                {
+                    "id": item["id"],
+                    "title": title,
+                    "artist": artist,
+                    "cover": item.get("album", {}).get("cover_xl"),
+                }
+            )
         if len(unique_tracks) >= limit:
             break
 
     return unique_tracks
 
 
-async def fetch_lyrics_by_id(track_id: int) -> dict | None:
-    url = f"https://lrclib.net/api/get/{track_id}"
+async def fetch_track_by_id(track_id: int) -> dict | None:
+    url = f"https://api.deezer.com/track/{track_id}"
     timeout = aiohttp.ClientTimeout(total=10)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(url) as response:
                 if response.status != 200:
                     return None
-                return await response.json()
+                item = await response.json()
+                if "error" in item:
+                    return None
+                return {
+                    "id": item["id"],
+                    "title": item.get("title", "Unknown").strip(),
+                    "artist": item.get("artist", {}).get("name", "Unknown").strip(),
+                    "cover": item.get("album", {}).get("cover_xl"),
+                }
     except Exception as e:
-        print(f"Fetch by ID error: {e}")
+        print(f"Deezer track error: {e}")
         return None
 
 
@@ -282,6 +303,35 @@ async def handle_audio(message: Message):
                 pass
 
 
+def build_search_page(query: str, tracks: list[dict], search_id: str, page: int, per_page: int = 8):
+    total_pages = (len(tracks) + per_page - 1) // per_page
+    start = page * per_page
+    page_tracks = tracks[start : start + per_page]
+
+    lines = []
+    buttons = []
+    for i, track in enumerate(page_tracks, start=start + 1):
+        title = html.escape(track["title"])
+        artist = html.escape(track["artist"])
+        lines.append(f"<b>{i}.</b> {title}\n👤 <i>{artist}</i>")
+        buttons.append(InlineKeyboardButton(text=str(i), callback_data=f"lyrics:{track['id']}"))
+
+    rows = [buttons[i : i + 4] for i in range(0, len(buttons), 4)]
+
+    if total_pages > 1:
+        nav_row = []
+        if page > 0:
+            nav_row.append(InlineKeyboardButton(text="⬅️", callback_data=f"page:{search_id}:{page - 1}"))
+        nav_row.append(InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="noop"))
+        if page < total_pages - 1:
+            nav_row.append(InlineKeyboardButton(text="➡️", callback_data=f"page:{search_id}:{page + 1}"))
+        rows.append(nav_row)
+
+    text = f"🔎 Results for <i>{html.escape(query)}</i>:\n\n" + "\n\n".join(lines)
+    keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
+    return text, keyboard
+
+
 @dp.message(F.text, F.chat.type == "private")
 async def handle_text_search(message: Message):
     query = message.text.strip()
@@ -291,7 +341,7 @@ async def handle_text_search(message: Message):
     status_msg = await message.reply("🔍 <i>Searching...</i>", parse_mode="HTML")
 
     try:
-        tracks = await search_lyrics(query)
+        tracks = await search_tracks(query)
 
         if not tracks:
             await message.reply(
@@ -300,51 +350,49 @@ async def handle_text_search(message: Message):
             )
             return
 
-        # If only one clear match is found, send lyrics immediately
         if len(tracks) == 1:
             track = tracks[0]
-            await send_lyrics_response(
-                message,
-                track.get("artistName", "Unknown"),
-                track.get("trackName", "Unknown"),
-                track["plainLyrics"],
-                reply=True,
-            )
+            cleaned_title = clean_title(track["title"])
+            lyrics = await fetch_lyrics(track["artist"], cleaned_title)
+            if not lyrics:
+                await message.reply(
+                    f"❌ Lyrics not found for <b>{html.escape(track['artist'])} - {html.escape(track['title'])}</b>.",
+                    parse_mode="HTML",
+                )
+                return
+            await send_lyrics_response(message, track["artist"], track["title"], lyrics, reply=True)
             return
 
-        # Build inline buttons for multiple matches
-        buttons = []
-        for track in tracks:
-            artist = track.get("artistName", "Unknown").strip()
-            title = track.get("trackName", "Unknown").strip()
+        search_id = uuid4().hex[:8]
+        if len(search_cache) > 200:
+            search_cache.clear()
+        search_cache[search_id] = {"query": query, "tracks": tracks}
 
-            if artist.lower() != "unknown" and artist.lower() != title.lower():
-                label = f"🎵 {title} — {artist}"
-            else:
-                label = f"🎵 {title}"
-
-            if len(label) > 60:
-                label = label[:57] + "..."
-            buttons.append(
-                [
-                    InlineKeyboardButton(
-                        text=label,
-                        callback_data=f"lyrics:{track['id']}",
-                    )
-                ]
-            )
-
-        keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
-        await message.reply(
-            f"🔎 Found <b>{len(tracks)}</b> matches for <i>{html.escape(query)}</i>.\nChoose a song:",
-            reply_markup=keyboard,
-            parse_mode="HTML",
-        )
+        text, keyboard = build_search_page(query, tracks, search_id, page=0)
+        await message.reply(text, reply_markup=keyboard, parse_mode="HTML")
     finally:
         try:
             await status_msg.delete()
         except Exception:
             pass
+
+
+@dp.callback_query(F.data.startswith("page:"))
+async def handle_search_page(callback: CallbackQuery):
+    _, search_id, page_str = callback.data.split(":")
+    data = search_cache.get(search_id)
+    if not data:
+        await callback.answer("Search expired. Please search again.", show_alert=True)
+        return
+
+    text, keyboard = build_search_page(data["query"], data["tracks"], search_id, page=int(page_str))
+    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "noop")
+async def handle_noop(callback: CallbackQuery):
+    await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("lyrics:"))
@@ -355,16 +403,25 @@ async def handle_lyrics_callback(callback: CallbackQuery):
     await callback.message.edit_text("⏳ <i>Fetching lyrics & translating...</i>", parse_mode="HTML")
 
     try:
-        track = await fetch_lyrics_by_id(track_id)
-        if not track or not track.get("plainLyrics"):
-            await callback.message.answer("❌ Sorry, lyrics for this track are no longer available.")
+        track = await fetch_track_by_id(track_id)
+        if not track:
+            await callback.message.answer("❌ Sorry, this track is no longer available.")
+            return
+
+        cleaned_title = clean_title(track["title"])
+        lyrics = await fetch_lyrics(track["artist"], cleaned_title)
+        if not lyrics:
+            await callback.message.answer(
+                f"❌ Lyrics not found for <b>{html.escape(track['artist'])} - {html.escape(track['title'])}</b>.",
+                parse_mode="HTML",
+            )
             return
 
         await send_lyrics_response(
             callback.message,
-            track.get("artistName", "Unknown"),
-            track.get("trackName", "Unknown"),
-            track["plainLyrics"],
+            track["artist"],
+            track["title"],
+            lyrics,
             reply=False,
         )
     finally:
