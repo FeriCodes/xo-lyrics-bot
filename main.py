@@ -45,6 +45,12 @@ def split_text(text: str, limit: int = 3500) -> list[str]:
     return chunks
 
 
+def is_persian(text: str) -> bool:
+    persian_chars = len(re.findall(r"[\u0600-\u06FF]", text))
+    letters = len(re.findall(r"[A-Za-z\u0600-\u06FF]", text))
+    return letters > 0 and (persian_chars / letters) > 0.3
+
+
 async def fetch_lyrics(artist: str, title: str) -> str | None:
     url = "https://lrclib.net/api/get"
     params = {
@@ -113,7 +119,7 @@ async def fetch_lyrics_by_id(track_id: int) -> dict | None:
 async def translate_lyrics(lyrics: str, retries: int = 3) -> str | None:
     prompt = (
         "Create a line-by-line bilingual version of the following song lyrics. "
-        "Write each original English line first, followed immediately on the next line "
+        "Write each original line first, followed immediately on the next line "
         "by its natural, fluent, and conversational Persian translation. "
         "Preserve blank lines between stanzas. Leave simple vocalizations (like 'Ah', 'Oh', 'Yeah') as-is without translation. "
         "Return ONLY the bilingual lyrics without any introduction, notes, or extra text.\n\n"
@@ -128,7 +134,7 @@ async def translate_lyrics(lyrics: str, retries: int = 3) -> str | None:
             return response.text.strip() if response.text else None
         except Exception as e:
             print(f"Translation error (attempt {attempt}/{retries}): {e}")
-            if "503" in str(e) and attempt < retries:
+            if ("503" in str(e) or "429" in str(e)) and attempt < retries:
                 await asyncio.sleep(2 * attempt)
                 continue
             return None
@@ -142,8 +148,16 @@ async def send_lyrics_response(
     lyrics: str,
     reply: bool = True,
 ):
-    bilingual = await translate_lyrics(lyrics)
-    content = bilingual if bilingual else lyrics
+    translation_failed = False
+    if is_persian(lyrics):
+        content = lyrics
+    else:
+        bilingual = await translate_lyrics(lyrics)
+        if bilingual:
+            content = bilingual
+        else:
+            content = lyrics
+            translation_failed = True
 
     safe_performer = html.escape(performer)
     safe_title = html.escape(title)
@@ -152,6 +166,9 @@ async def send_lyrics_response(
         header = f"🎵 <b>{safe_title}</b>\n👤 <i>{safe_performer}</i>\n\n"
     else:
         header = f"🎵 <b>{safe_title}</b>\n\n"
+
+    if translation_failed:
+        header += "⚠️ <i>Translation unavailable right now (showing original lyrics):</i>\n\n"
 
     chunks = split_text(content, limit=3500)
     total_parts = len(chunks)
