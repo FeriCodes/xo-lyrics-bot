@@ -30,6 +30,21 @@ def clean_title(text: str) -> str:
     return cleaned.strip()
 
 
+def split_text(text: str, limit: int = 3500) -> list[str]:
+    chunks = []
+    while len(text) > limit:
+        cut = text.rfind("\n\n", 0, limit)
+        if cut <= 0:
+            cut = text.rfind("\n", 0, limit)
+        if cut <= 0:
+            cut = limit
+        chunks.append(text[:cut].strip())
+        text = text[cut:].strip()
+    if text:
+        chunks.append(text)
+    return chunks
+
+
 async def fetch_lyrics(artist: str, title: str) -> str | None:
     url = "https://lrclib.net/api/get"
     params = {
@@ -138,27 +153,19 @@ async def send_lyrics_response(
     else:
         header = f"🎵 <b>{safe_title}</b>\n\n"
 
-    safe_content = html.escape(content)
-    max_chunk = 4096 - len(header) - 50
-    send_fn = message.reply if reply else message.answer
+    chunks = split_text(content, limit=3500)
+    total_parts = len(chunks)
 
-    if len(safe_content) <= max_chunk:
-        full_text = f"{header}<blockquote expandable>{safe_content}</blockquote>"
+    for index, chunk in enumerate(chunks, start=1):
+        safe_chunk = html.escape(chunk)
+        send_fn = message.reply if (reply and index == 1) else message.answer
+
+        if total_parts == 1:
+            full_text = f"{header}<blockquote expandable>{safe_chunk}</blockquote>"
+        else:
+            full_text = f"{header}<i>(Part {index}/{total_parts})</i>\n<blockquote expandable>{safe_chunk}</blockquote>"
+
         await send_fn(full_text, parse_mode="HTML")
-    else:
-        # Split cleanly at a newline so no line gets cut in half
-        split_idx = safe_content.rfind("\n", 0, max_chunk)
-        if split_idx == -1:
-            split_idx = max_chunk
-
-        part1 = safe_content[:split_idx].strip()
-        part2 = safe_content[split_idx:].strip()[:max_chunk]
-
-        await send_fn(f"{header}<blockquote expandable>{part1}</blockquote>", parse_mode="HTML")
-        await send_fn(
-            f"{header}<i>(Part 2)</i>\n<blockquote expandable>{part2}</blockquote>",
-            parse_mode="HTML",
-        )
 
 
 @dp.message(CommandStart())
